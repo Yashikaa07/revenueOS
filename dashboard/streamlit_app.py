@@ -2,6 +2,7 @@ import streamlit as st
 import plotly.express as px
 import pandas as pd
 import sys
+import re
 import os
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
@@ -20,14 +21,22 @@ def load_data():
         if api_key:
             headers = {"Authorization": f"Bearer {api_key}"}
             url = "https://api.hubapi.com/crm/v3/objects/contacts"
-            params = {"limit": 1000, "properties": "firstname,email,hs_lead_status,createdate,num_employees,annualrevenue,hs_analytics_source"}
-            response = requests.get(url, headers=headers, params=params)
-            data = response.json()
-            if "results" in data and len(data["results"]) > 0:
-                contacts = []
-                for result in data["results"]:
-                    props = result.get("properties", {})
-                    contacts.append({"employees": props.get("num_employees") or "10-50", "revenue": props.get("annualrevenue") or "1-10M", "source": props.get("hs_analytics_source") or "website", "icp_score": min(100, max(40, len(props.get("email","x") or "x") * 3 + 40)), "status": (props.get("hs_lead_status") or props.get("status") or "warm").lower(), "date_added": (props.get("createdate") or "2024-01-01")[:10]})
+            # HubSpot returns at most 100 contacts per page, so follow the paging cursor.
+            params = {"limit": 100, "properties": "firstname,lastname,company,jobtitle,industry,numemployees,annualrevenue,hs_analytics_source,createdate"}
+            contacts = []
+            while True:
+                response = requests.get(url, headers=headers, params=params, timeout=15)
+                response.raise_for_status()
+                data = response.json()
+                for result in data.get("results", []):
+                    p = result.get("properties", {})
+                    source = (p.get("hs_analytics_source") or "unknown").lower()
+                    contacts.append({"first_name": p.get("firstname"), "last_name": p.get("lastname"), "company": p.get("company"), "jobtitle": p.get("jobtitle") or "", "industry": p.get("industry") or "Unknown", "employees": p.get("numemployees") or "0", "revenue": p.get("annualrevenue") or "Unknown", "source": "referral" if source == "referrals" else source, "date_added": (p.get("createdate") or "2024-01-01")[:10]})
+                after = data.get("paging", {}).get("next", {}).get("after")
+                if not after:
+                    break
+                params["after"] = after
+            if contacts:
                 return pd.DataFrame(contacts)
     except Exception as e:
         st.warning(f"HubSpot failed: {e}")
@@ -37,12 +46,26 @@ def load_data():
         return pd.read_csv(path)
     return pd.DataFrame()
 
+def apply_scoring(frame):
+    """Score every record with the same four-factor model used for new leads."""
+    frame = frame.rename(columns={"title": "jobtitle"}).copy()
+    def score_row(row):
+        numbers = [int(n) for n in re.findall(r"\d+", str(row.get("employees", "")).replace(",", ""))]
+        size = sum(numbers) // len(numbers) if numbers else 0
+        result = score_lead({"job_title": str(row.get("jobtitle", "")), "source": str(row.get("source", ""))},
+                            {"industry": str(row.get("industry", "")), "employee_count": size})
+        return pd.Series([result["score"], result["grade"].lower(), "; ".join(result["reasons"])])
+    frame[["icp_score", "status", "score_reasons"]] = frame.apply(score_row, axis=1)
+    return frame
+
 st.set_page_config(page_title="RevenueOS", layout="wide")
 st.title("RevenueOS")
 st.caption("AI-powered lead enrichment, scoring, and outreach automation")
 
 
 df = load_data()
+if not df.empty:
+    df = apply_scoring(df)
 if df.empty:
     st.warning("No data found. Check leads_dataset.csv")
     st.stop()
@@ -89,8 +112,8 @@ with tab1:
         col1.metric("ICP Score", f"{r['score']}/100")
         col2.metric("Grade", r['grade'])
         col3.metric("Industry", r["company_data"].get("industry", "Unknown"))
-        col4.metric("Employees", r["company_data"].get("employees", 0))
-        col5.metric("Revenue", r["company_data"].get("revenue", "Unknown"))
+        col4.metric("Employees", r["company_data"].get("employee_count", 0))
+        col5.metric("Revenue", r["company_data"].get("annual_revenue", "Unknown"))
         st.divider()
         c1, c2 = st.columns(2)
         with c1:
@@ -99,7 +122,7 @@ with tab1:
             st.write(f"**Title:** {r['lead_data']['job_title']}")
             st.write(f"**Company:** {r['lead_data']['company']}")
             st.write(f"**Industry:** {r['company_data'].get('industry', 'Unknown')}")
-            st.write(f"**Revenue:** {r['company_data'].get('revenue', 'Unknown')}")
+            st.write(f"**Revenue:** {r['company_data'].get('annual_revenue', 'Unknown')}")
         with c2:
             st.subheader("AI Generated Email")
             if r["grade"] == "HOT" and r["email_content"]:
@@ -114,7 +137,7 @@ with tab1:
                     else:
                         st.error(f"Failed: {msg}")
             else:
-                st.info(f"Score is {r['score']}/100  AI email triggers at 40+")
+                st.info(f"Score is {r['score']}/100  AI email triggers at 70+")
         st.divider()
 
     if not df.empty:
@@ -220,6 +243,7 @@ Lead details:
 - Revenue range: {selected['revenue']}
 - Days in pipeline: {selected['days_inactive']}
 - ICP Score: {selected['icp_score']}
+- Scoring model reasons: {selected['score_reasons']}
 Give a 3-5 sentence explanation. Be specific and direct. Mention what's working in their favor and what's holding the score back. No emojis. No fluff.
 """
 
